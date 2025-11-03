@@ -1,0 +1,374 @@
+<!--
+id: 12002
+variant: standard
+title: "Retro Football (CC0)"
+---
+CC0 1.0 Universal (CC0 1.0) Public Domain Dedication
+This code is dedicated to the public domain. Use, modify, and share freely.
+-->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Retro Football - Trinket</title>
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<style>
+  html,body { height:100%; margin:0; background:#071218; color:#e6eef8; font-family: system-ui, -apple-system, "Segoe UI", Roboto, Arial; }
+  .wrap { display:flex; flex-direction:column; align-items:center; padding:10px; gap:8px; }
+  canvas { background:#0b1a1a; border-radius:8px; box-shadow:0 6px 20px rgba(0,0,0,0.6); image-rendering: pixelated; }
+  .hud { display:flex; gap:16px; align-items:center; }
+  .hint { font-size:13px; opacity:0.9; }
+  .big { font-weight:700; font-size:18px; }
+  button { padding:6px 10px; border-radius:6px; border:0; cursor:pointer; background:#1b8; color:#021; }
+  .footer { font-size:12px; opacity:0.75; }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hud">
+      <div class="big" id="score">Score: 0</div>
+      <div class="hint">Down: <span id="down">1</span> • Yards to 1st: <span id="yards">20</span></div>
+      <div class="hint">Lives: <span id="lives">3</span></div>
+      <div class="hint">Controls: ←/A →/D • ↑/W/Space Jump • Shift Sprint</div>
+      <button id="restart">Restart</button>
+    </div>
+    <canvas id="game" width="800" height="420"></canvas>
+    <div class="footer">Retro Football — Public domain (CC0). Paste & run on Trinket.io</div>
+  </div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+
+  // UI refs
+  const scoreEl = document.getElementById('score');
+  const downEl = document.getElementById('down');
+  const yardsEl = document.getElementById('yards');
+  const livesEl = document.getElementById('lives');
+  document.getElementById('restart').addEventListener('click', resetGame);
+
+  // Controls
+  const keys = { left:false, right:false, up:false, sprint:false };
+  window.addEventListener('keydown', e => {
+    if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') keys.left = true;
+    if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') keys.right = true;
+    if (e.key === 'ArrowUp' || e.key === 'w' || e.key === 'W' || e.key === ' ') keys.up = true;
+    if (e.shiftKey) keys.sprint = true;
+  });
+  window.addEventListener('keyup', e => {
+    if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') keys.left = false;
+    if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') keys.right = false;
+    if (e.key === 'ArrowUp' || e.key === 'w' || e.key === 'W' || e.key === ' ') keys.up = false;
+    if (!e.shiftKey) keys.sprint = false;
+  });
+
+  // Game state
+  let score = 0;
+  let lives = 3;
+  let down = 1;
+  let yardsToFirst = 20; // need to gain this many yards
+  const startLineX = 60; // line of scrimmage x
+  let lineOfScrimmage = startLineX;
+  // Field layout
+  const endZoneX = W - 80;
+
+  // Player
+  const player = {
+    w:22, h:32,
+    x: startLineX, y: H - 90,
+    vx:0, vy:0,
+    speed: 2.2,
+    sprintMultiplier: 1.9,
+    jumpPower: 9.2,
+    onGround:true,
+    carryingBall: true,
+  };
+
+  // Defenders array
+  let defenders = [];
+  const defenderTemplate = () => ({
+    w:22, h:32,
+    x: W + Math.random()*240,
+    y: H - 90,
+    vx: - (1.2 + Math.random()*1.6),
+    tackleCooldown: 0
+  });
+
+  // Timers
+  let spawnTimer = 0;
+  let lastTime = performance.now();
+  let gameOver = false;
+
+  // Retro pixel-ish field grid (yard markers)
+  function drawField() {
+    // turf
+    ctx.fillStyle = '#0b3b17';
+    ctx.fillRect(0, H-100, W, 100);
+    // lighter stripes
+    for (let i=0;i<14;i++){
+      if (i%2===0) {
+        ctx.fillStyle = 'rgba(11,59,23,0.15)';
+        ctx.fillRect(i*(W/14), H-100, (W/14), 100);
+      }
+    }
+    // yard lines
+    ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+    ctx.lineWidth = 1;
+    for (let x=0; x<=W; x += 40) {
+      ctx.beginPath();
+      ctx.moveTo(x, H-100);
+      ctx.lineTo(x, H-30);
+      ctx.stroke();
+    }
+    // end zone
+    ctx.fillStyle = '#0b1326';
+    ctx.fillRect(endZoneX, H-100, W-endZoneX, 100);
+    ctx.fillStyle = 'rgba(255,255,255,0.9)';
+    ctx.font = '14px monospace';
+    ctx.fillText('END ZONE', endZoneX+8, H-60);
+    // line of scrimmage marker
+    ctx.fillStyle = 'rgba(255,215,70,0.95)';
+    ctx.fillRect(lineOfScrimmage-2, H-100, 3, 100);
+  }
+
+  // Utility collision
+  function rectsOverlap(a,b) {
+    return a.x < b.x + b.w && a.x + a.w > b.x &&
+           a.y < b.y + b.h && a.y + a.h > b.y;
+  }
+
+  // Update logic
+  function update(dt) {
+    if (gameOver) return;
+
+    // spawn defenders occasionally
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) {
+      spawnTimer = 1.0 + Math.random()*1.5;
+      defenders.push(defenderTemplate());
+      // limit defenders
+      if (defenders.length > 6) defenders.shift();
+    }
+
+    // player movement
+    const targetSpeed = player.speed * (keys.sprint ? player.sprintMultiplier : 1);
+    if (keys.left) player.vx -= 0.12;
+    if (keys.right) player.vx += 0.12;
+    // soft cap
+    if (player.vx > targetSpeed) player.vx = targetSpeed;
+    if (player.vx < -targetSpeed) player.vx = -targetSpeed;
+    // friction
+    player.vx *= player.onGround ? 0.86 : 0.98;
+
+    // jump
+    if (keys.up && player.onGround) {
+      player.vy = -player.jumpPower;
+      player.onGround = false;
+    }
+
+    // gravity
+    player.vy += 0.5;
+    player.x += player.vx;
+    player.y += player.vy;
+
+    // world bounds
+    if (player.x < 10) { player.x = 10; player.vx = 0; }
+    if (player.x + player.w > W-6) player.x = W-6-player.w;
+    if (player.y + player.h >= H - 30) {
+      player.y = H - 30 - player.h;
+      player.vy = 0;
+      player.onGround = true;
+    }
+
+    // defenders AI: simple move left; if behind player, accelerate; occasional burst
+    for (let d of defenders) {
+      // gradually approach player
+      const dist = (player.x - d.x);
+      // if behind (to the left of player), they try to catch up
+      if (d.x > player.x + 10) {
+        d.vx -= 0.03;
+      } else {
+        // slow slightly
+        d.vx += 0.01;
+      }
+      // clamp
+      if (d.vx < -3.0) d.vx = -3.0;
+      if (d.vx > -0.6) d.vx = -0.6;
+      // small random burst
+      if (Math.random() < 0.002) d.vx -= 0.8;
+
+      d.x += d.vx;
+
+      // collisions with player => tackle
+      if (d.tackleCooldown <= 0 && rectsOverlap(d, player)) {
+        d.tackleCooldown = 0.6;
+        handleTackle(d);
+      }
+      d.tackleCooldown = Math.max(0, d.tackleCooldown - dt);
+    }
+
+    // remove defenders that passed far left
+    defenders = defenders.filter(d => d.x + d.w > -120);
+
+    // touchdown check
+    if (player.x + player.w >= endZoneX) {
+      // touchdown!
+      score += 7;
+      flashText('TOUCHDOWN!', '#ffdc73');
+      resetAfterScore();
+    }
+
+    // Update UI: if player advanced past line of scrimmage (gain yards)
+    const yardsGained = Math.max(0, Math.floor((player.x - lineOfScrimmage) / 4));
+    const remaining = Math.max(0, yardsToFirst - yardsGained);
+    yardsEl.textContent = remaining;
+    scoreEl.textContent = 'Score: ' + score;
+    downEl.textContent = down;
+    livesEl.textContent = lives;
+  }
+
+  function handleTackle(defender) {
+    // if tackled, lose a down and reset to LOS (lineOfScrimmage)
+    down++;
+    lives = Math.max(0, lives - 1);
+    flashText('TACKLED!', '#ff6b6b');
+    // reset player position to LOS with small penalty pushback
+    player.x = Math.max(12, lineOfScrimmage - 8);
+    player.vx = -0.6;
+    player.vy = -3;
+    player.onGround = false;
+
+    // if out of downs or out of lives -> turnover / game over or reset downs
+    if (down > 4 || lives <= 0) {
+      // turnover: reset downs and lose small score penalty
+      flashText('TURNOVER', '#c46bff');
+      score = Math.max(0, score - 3);
+      down = 1;
+      yardsToFirst = 20;
+      lineOfScrimmage = startLineX;
+      // clear defenders and respawn
+      defenders = [];
+      if (lives <= 0) {
+        setTimeout(() => {
+          gameOver = true;
+          alert('Game Over — out of lives! Press Restart to try again.');
+        }, 50);
+      }
+    }
+  }
+
+  function resetAfterScore() {
+    // after touchdown, reset to start field with small delay
+    lineOfScrimmage = startLineX;
+    down = 1;
+    yardsToFirst = 20;
+    player.x = startLineX;
+    player.y = H - 90;
+    player.vx = 0; player.vy = 0;
+    defenders = [];
+  }
+
+  // small floating notification
+  let floatingText = null;
+  function flashText(text, color) {
+    floatingText = { text, color, ttl: 1.6 };
+  }
+
+  // draw logic
+  function draw() {
+    // clear
+    ctx.clearRect(0,0,W,H);
+    // background sky
+    ctx.fillStyle = '#0b1b2a';
+    ctx.fillRect(0,0,W,H-100);
+
+    // scoreboard bar
+    ctx.fillStyle = '#02121b';
+    ctx.fillRect(0,0,W,44);
+    ctx.fillStyle = '#e6eef8';
+    ctx.font = '16px monospace';
+    ctx.fillText('RETRO FOOTBALL', 12, 28);
+
+    // field
+    drawField();
+
+    // draw defenders (retro blocky)
+    for (let d of defenders) {
+      ctx.save();
+      ctx.translate(Math.round(d.x), Math.round(d.y));
+      // body
+      ctx.fillStyle = '#3232ff';
+      ctx.fillRect(0,0,d.w,d.h);
+      // helmet
+      ctx.fillStyle = '#0a0a0a';
+      ctx.fillRect(2,2,6,8);
+      // face stripe
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(10,6,6,2);
+      ctx.restore();
+    }
+
+    // draw player (green uniform)
+    ctx.save();
+    ctx.translate(Math.round(player.x), Math.round(player.y));
+    ctx.fillStyle = '#ff8c42';
+    ctx.fillRect(0,0,player.w,player.h);
+    // helmet
+    ctx.fillStyle = '#111';
+    ctx.fillRect(2,2,6,8);
+    // ball (on chest)
+    ctx.fillStyle = '#6b3f14';
+    ctx.fillRect(player.w/2-6, player.h/2-2, 12, 8);
+    ctx.restore();
+
+    // HUD overlays: downs/yardline already in page, draw small marker showing LOS
+    ctx.fillStyle = 'rgba(255,255,255,0.06)';
+    ctx.fillRect(lineOfScrimmage+12, H-140, 6, 40);
+
+    // floating text
+    if (floatingText) {
+      ctx.globalAlpha = Math.max(0, floatingText.ttl / 1.6);
+      ctx.fillStyle = floatingText.color || '#fff';
+      ctx.font = '28px monospace';
+      ctx.fillText(floatingText.text, W/2 - ctx.measureText(floatingText.text).width/2, 120);
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  function loop(ts) {
+    const dt = Math.min(1/30, (ts - lastTime) / 1000);
+    update(dt);
+    draw();
+    // update floating text TTL
+    if (floatingText) {
+      floatingText.ttl -= dt;
+      if (floatingText.ttl <= 0) floatingText = null;
+    }
+    lastTime = ts;
+    requestAnimationFrame(loop);
+  }
+
+  // reset/initialize
+  function resetGame() {
+    score = 0;
+    lives = 3;
+    down = 1;
+    yardsToFirst = 20;
+    lineOfScrimmage = startLineX;
+    player.x = startLineX; player.y = H - 90; player.vx = 0; player.vy = 0;
+    defenders = [];
+    spawnTimer = 0.6;
+    floatingText = { text: 'KICKOFF!', color:'#7be0ff', ttl: 1.4 };
+    gameOver = false;
+  }
+
+  // start
+  resetGame();
+  requestAnimationFrame(loop);
+
+})();
+</script>
+</body>
+</html>
